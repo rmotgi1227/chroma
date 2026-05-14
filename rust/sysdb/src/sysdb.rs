@@ -2777,7 +2777,10 @@ impl SysDb {
                     .await
             }
             SysDb::Sqlite(_) => unimplemented!(),
-            SysDb::Test(_) => unimplemented!(),
+            SysDb::Test(test) => {
+                test.try_finish_async_attached_function_invocation(request)
+                    .await
+            }
         }
     }
 
