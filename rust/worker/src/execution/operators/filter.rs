@@ -255,7 +255,11 @@ impl MetadataProvider<'_> {
         query: &str,
     ) -> Result<RoaringBitmap, FilterError> {
         match self {
-            MetadataProvider::CompactData(metadata_segment_reader, record_segment_reader, _) => {
+            MetadataProvider::CompactData(
+                metadata_segment_reader,
+                record_segment_reader,
+                options,
+            ) => {
                 match metadata_segment_reader.fts_index_reader.as_ref() {
                     Some(FtsIndexReader::Trigram(reader)) => {
                         Ok(reader
@@ -287,24 +291,23 @@ impl MetadataProvider<'_> {
                         // Verify with str::contains(query) — case-sensitive substring
                         // match, consistent with the Log path and $contains semantics.
                         //
-                        // Budget: verify up to 50K candidates. Brute-force throughput
-                        // varies with document length (~1M docs/sec for short docs,
-                        // ~300K for long). 50K keeps verification within ~100ms for
-                        // typical workloads. Candidates beyond the budget are included
-                        // unverified (include-all) to preserve recall at the cost of
-                        // precision.
+                        // Budget: verify up to `bruteforce_candidate_limit` candidates.
+                        // Brute-force throughput varies with document length (~1M
+                        // docs/sec for short docs, ~300K for long). Candidates beyond
+                        // the budget are included unverified (include-all) to preserve
+                        // recall at the cost of precision.
                         //
                         // TODO: cursor-based pagination could continue brute-force
                         // verification across multiple query rounds, improving
                         // precision for large candidate sets without exceeding the
                         // per-round latency budget.
-                        const BRUTEFORCE_CANDIDATE_LIMIT: usize = 50_000;
+                        let limit = options.bruteforce_candidate_limit;
 
                         let Some(rec_reader) = record_segment_reader else {
                             return Ok(candidates);
                         };
-                        let to_verify: Vec<u32> = candidates.iter().take(BRUTEFORCE_CANDIDATE_LIMIT).collect();
-                        let unverified: RoaringBitmap = candidates.iter().skip(BRUTEFORCE_CANDIDATE_LIMIT).collect();
+                        let to_verify: Vec<u32> = candidates.iter().take(limit).collect();
+                        let unverified: RoaringBitmap = candidates.iter().skip(limit).collect();
                         let fetch_futures: Vec<_> = to_verify
                             .into_iter()
                             .map(|id| async move {
@@ -350,7 +353,8 @@ impl MetadataProvider<'_> {
                 let trigram_reader = match metadata_segment_reader.fts_index_reader.as_ref() {
                     Some(FtsIndexReader::Trigram(r)) => Some(r),
                     Some(FtsIndexReader::TokenBitmap(_, _)) => {
-                        tracing::info!("Regex filtering not supported on TokenBitmap FTS index, returning empty");
+                        // TODO: Add regex support for the TokenBitmap index.
+                        tracing::info!("Regex filtering not yet supported on TokenBitmap FTS index, returning empty");
                         None
                     }
                     None => None,
@@ -741,6 +745,7 @@ impl Operator<FilterInput, FilterOutput> for Filter {
                 .bloom_filter_manager
                 .as_ref()
                 .is_some_and(|mgr| input.logs.len() >= mgr.storage_fetch_threshold()),
+            ..Default::default()
         };
         let cloned_record_segment_reader = record_segment_reader.clone();
         let materialized_logs = materialize_logs(
