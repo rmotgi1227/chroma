@@ -261,13 +261,15 @@ type Cmek struct {
 }
 
 type Schema struct {
-	Defaults                 ValueTypes            `json:"defaults"`
-	Keys                     map[string]ValueTypes `json:"keys"`
-	Cmek                     *Cmek                 `json:"cmek,omitempty"`
-	SourceAttachedFunctionID *string               `json:"source_attached_function_id,omitempty"`
+	Defaults                   ValueTypes            `json:"defaults"`
+	Keys                       map[string]ValueTypes `json:"keys"`
+	Cmek                       *Cmek                 `json:"cmek,omitempty"`
+	SourceAttachedFunctionIds  []string              `json:"source_attached_function_ids,omitempty"`
+	SourceAttachedFunctionType *string               `json:"source_attached_function_type,omitempty"`
 }
 
-// GetSourceAttachedFunctionIDFromSchema parses a schema string and returns the source attached function ID if present
+// GetSourceAttachedFunctionTypeFromSchema parses a schema string and returns the source attached function type if present
+// Renamed from GetSourceAttachedFunctionIDFromSchema but keeping the old name for compatibility
 func GetSourceAttachedFunctionIDFromSchema(schemaStr *string) *string {
 	if schemaStr == nil || *schemaStr == "" || *schemaStr == "{}" {
 		return nil
@@ -276,7 +278,19 @@ func GetSourceAttachedFunctionIDFromSchema(schemaStr *string) *string {
 	if err := json.Unmarshal([]byte(*schemaStr), &schema); err != nil {
 		return nil
 	}
-	return schema.SourceAttachedFunctionID
+	return schema.SourceAttachedFunctionType
+}
+
+// GetSourceAttachedFunctionIdsFromSchema parses a schema string and returns the source attached function IDs if present
+func GetSourceAttachedFunctionIdsFromSchema(schemaStr *string) []string {
+	if schemaStr == nil || *schemaStr == "" || *schemaStr == "{}" {
+		return nil
+	}
+	var schema Schema
+	if err := json.Unmarshal([]byte(*schemaStr), &schema); err != nil {
+		return nil
+	}
+	return schema.SourceAttachedFunctionIds
 }
 
 // UpdateSchemaFromConfig merges an InternalCollectionConfiguration into a Schema

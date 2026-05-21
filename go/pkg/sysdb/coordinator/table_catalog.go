@@ -731,32 +731,44 @@ func (tc *Catalog) softDeleteCollection(ctx context.Context, deleteCollection *m
 			}
 		}
 
-		// If this collection is an output collection, soft delete the attached function that created it
-		// Check schema for source_attached_function_id
-		if sourceAttachedFunctionIDStr := model.GetSourceAttachedFunctionIDFromSchema(collections[0].Collection.SchemaStr); sourceAttachedFunctionIDStr != nil {
-			attachedFunctionID, parseErr := uuid.Parse(*sourceAttachedFunctionIDStr)
-			if parseErr != nil {
-				log.Error("Failed to parse attached function ID from schema", zap.Error(parseErr), zap.String("value", *sourceAttachedFunctionIDStr))
-				return parseErr
-			}
-			attachedFunction, err := tc.metaDomain.AttachedFunctionDb(txCtx).GetAttachedFunctions(&attachedFunctionID, nil, nil, true)
-			if err != nil {
-				log.Error("Failed to get attached function by ID", zap.Error(err), zap.String("attached_function_id", attachedFunctionID.String()))
-				return err
-			}
-			if len(attachedFunction) == 0 {
-				log.Info("Attached function not found, may have been deleted already", zap.String("attached_function_id", attachedFunctionID.String()))
-			} else {
-				inputCollectionID, parseErr := uuid.Parse(attachedFunction[0].InputCollectionID)
-				if parseErr != nil {
-					log.Error("Failed to parse input collection ID", zap.Error(parseErr), zap.String("input_collection_id", attachedFunction[0].InputCollectionID))
-					return parseErr
+		// If this collection is an output collection, detach all functions that write to it
+		// Check schema for source_attached_function_ids
+		if functionIDs := model.GetSourceAttachedFunctionIdsFromSchema(collections[0].Collection.SchemaStr); len(functionIDs) > 0 {
+			log.Info("Deleting output collection with attached functions",
+				zap.String("collection_id", deleteCollection.ID.String()),
+				zap.String("collection_name", *collections[0].Collection.Name),
+				zap.Strings("attached_function_ids", functionIDs))
+
+			// Detach each function that writes to this output collection
+			for _, functionIDStr := range functionIDs {
+				functionID, err := uuid.Parse(functionIDStr)
+				if err != nil {
+					log.Error("Failed to parse attached function ID", zap.Error(err), zap.String("function_id", functionIDStr))
+					continue
 				}
-				log.Info("Soft deleting attached function for output collection",
-					zap.String("attached_function_id", attachedFunctionID.String()),
-					zap.String("output_collection_id", deleteCollection.ID.String()))
-				if err := tc.metaDomain.AttachedFunctionDb(txCtx).SoftDeleteByID(attachedFunctionID, inputCollectionID); err != nil {
-					return err
+
+				// Get the attached function to find its input collection ID
+				attachedFunctions, err := tc.metaDomain.AttachedFunctionDb(txCtx).GetAttachedFunctions(&functionID, nil, nil, false)
+				if err != nil {
+					log.Error("Failed to get attached function", zap.Error(err), zap.String("attached_function_id", functionIDStr))
+					continue
+				}
+
+				if len(attachedFunctions) > 0 {
+					af := attachedFunctions[0]
+					inputCollectionID, err := uuid.Parse(af.InputCollectionID)
+					if err != nil {
+						log.Error("Failed to parse input collection ID", zap.Error(err), zap.String("input_collection_id", af.InputCollectionID))
+						continue
+					}
+
+					log.Info("Soft deleting attached function for output collection",
+						zap.String("attached_function_id", functionIDStr),
+						zap.String("output_collection_id", deleteCollection.ID.String()))
+
+					if err := tc.metaDomain.AttachedFunctionDb(txCtx).SoftDeleteByID(functionID, inputCollectionID); err != nil {
+						log.Error("Failed to soft delete attached function", zap.Error(err), zap.String("attached_function_id", functionIDStr))
+					}
 				}
 			}
 		}

@@ -245,10 +245,17 @@ pub fn validate_search_payload(payload: &SearchPayload) -> Result<(), Validation
 
 /// Validate schema
 pub fn validate_schema(schema: &Schema) -> Result<(), ValidationError> {
-    // Prevent users from setting source_attached_function_id - only the system can set this
-    if schema.source_attached_function_id.is_some() {
+    // Prevent users from setting source_attached_function_ids or source_attached_function_type - only the system can set these
+    if schema.source_attached_function_ids.is_some() {
         return Err(ValidationError::new("schema").with_message(
-            "Cannot set source_attached_function_id. This field is reserved for system use.".into(),
+            "Cannot set source_attached_function_ids. This field is reserved for system use."
+                .into(),
+        ));
+    }
+    if schema.source_attached_function_type.is_some() {
+        return Err(ValidationError::new("schema").with_message(
+            "Cannot set source_attached_function_type. This field is reserved for system use."
+                .into(),
         ));
     }
 

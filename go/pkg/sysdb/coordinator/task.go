@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -172,6 +173,42 @@ func (s *Coordinator) AttachFunction(ctx context.Context, req *coordinatorpb.Att
 			log.Error("AttachFunction: cannot attach function to an output collection",
 				zap.String("input_collection_id", req.InputCollectionId))
 			return common.ErrCannotAttachToOutputCollection
+		}
+
+		// Check if output collection already exists
+		existingOutputCollections, err := s.catalog.metaDomain.CollectionDb(txCtx).GetCollections(nil, &req.OutputCollectionName, req.TenantId, req.Database, nil, nil, false)
+		if err != nil {
+			log.Error("AttachFunction: failed to check for existing output collection", zap.Error(err))
+			return err
+		}
+
+		if len(existingOutputCollections) > 0 {
+			// Output collection exists - check if it has source_attached_function_type and if it matches
+			existingCollection := existingOutputCollections[0]
+
+			// Parse existing collection schema to check source_attached_function_type
+			if existingCollection.Collection.SchemaStr != nil && *existingCollection.Collection.SchemaStr != "" {
+				var existingSchema map[string]interface{}
+				if err := json.Unmarshal([]byte(*existingCollection.Collection.SchemaStr), &existingSchema); err != nil {
+					log.Error("AttachFunction: failed to parse existing collection schema", zap.Error(err))
+					return grpcutils.BuildInternalGrpcError("failed to parse existing collection schema")
+				}
+
+				// Check if source_attached_function_type matches
+				if sourceFunctionType, ok := existingSchema["source_attached_function_type"].(string); ok {
+					if sourceFunctionType != function.Name {
+						return grpcutils.BuildAlreadyExistsGrpcError(fmt.Sprintf("output collection '%s' already exists with different function type '%s' (trying to attach '%s')",
+							req.OutputCollectionName, sourceFunctionType, function.Name))
+					}
+					// Function types match - allow the attachment
+				} else {
+					// Existing collection has no source_attached_function_type - reject
+					return grpcutils.BuildAlreadyExistsGrpcError(fmt.Sprintf("output collection '%s' already exists without attached function metadata", req.OutputCollectionName))
+				}
+			} else {
+				// Existing collection has no schema - reject
+				return grpcutils.BuildAlreadyExistsGrpcError(fmt.Sprintf("output collection '%s' already exists without schema", req.OutputCollectionName))
+			}
 		}
 
 		// Serialize params
@@ -502,54 +539,129 @@ func (s *Coordinator) FinishCreateAttachedFunction(ctx context.Context, req *coo
 			return common.ErrDatabaseNotFound
 		}
 
-		// 4. Generate new collection UUID
-		collectionID := types.NewUniqueID()
-
-		// 5. Create the output collection with segments
-		dimension := int32(1) // Default dimension for attached function output collections
-
-		// Use the schema string passed from Rust (contains default schema + source_attached_function_id)
-		schemaStr := req.OutputCollectionSchemaStr
-
-		collection := &model.CreateCollection{
-			ID:                   collectionID,
-			Name:                 attachedFunction.OutputCollectionName,
-			ConfigurationJsonStr: "{}", // Empty JSON object for default config
-			SchemaStr:            &schemaStr,
-			TenantID:             attachedFunction.TenantID,
-			DatabaseName:         database.Name,
-			Dimension:            &dimension,
-		}
-
-		// Create segments for the collection (distributed setup with HNSW)
-		segments := []*model.Segment{
-			{
-				ID:           types.NewUniqueID(),
-				Type:         "urn:chroma:segment/vector/hnsw-distributed",
-				Scope:        "VECTOR",
-				CollectionID: collectionID,
-			},
-			{
-				ID:           types.NewUniqueID(),
-				Type:         "urn:chroma:segment/metadata/blockfile",
-				Scope:        "METADATA",
-				CollectionID: collectionID,
-			},
-			{
-				ID:           types.NewUniqueID(),
-				Type:         "urn:chroma:segment/record/blockfile",
-				Scope:        "RECORD",
-				CollectionID: collectionID,
-			},
-		}
-
-		_, _, err = s.catalog.CreateCollectionAndSegments(txCtx, collection, segments, 0)
+		// 4. Check if output collection already exists
+		existingCollections, err := s.catalog.metaDomain.CollectionDb(txCtx).GetCollections(nil, &attachedFunction.OutputCollectionName, attachedFunction.TenantID, database.Name, nil, nil, false)
 		if err != nil {
-			log.Error("FinishCreateAttachedFunction: failed to create output collection", zap.Error(err))
-			if err == common.ErrCollectionUniqueConstraintViolation {
-				return grpcutils.BuildAlreadyExistsGrpcError(fmt.Sprintf("output collection '%s' already exists", collection.Name))
-			}
+			log.Error("FinishCreateAttachedFunction: failed to check for existing output collection", zap.Error(err))
 			return err
+		}
+
+		var collectionID types.UniqueID
+		if len(existingCollections) > 0 {
+			// Output collection exists - check if function type matches
+			existingCollection := existingCollections[0]
+
+			// Get the function name for the current attached function
+			functionName, err := dbmodel.GetFunctionNameByID(attachedFunction.FunctionID)
+			if err != nil {
+				log.Error("FinishCreateAttachedFunction: unknown function ID", zap.Error(err))
+				return err
+			}
+
+			// Parse existing collection schema to check source_attached_function_type
+			if existingCollection.Collection.SchemaStr != nil && *existingCollection.Collection.SchemaStr != "" {
+				var existingSchema map[string]interface{}
+				if err := json.Unmarshal([]byte(*existingCollection.Collection.SchemaStr), &existingSchema); err != nil {
+					log.Error("FinishCreateAttachedFunction: failed to parse existing collection schema", zap.Error(err))
+					return grpcutils.BuildInternalGrpcError("failed to parse existing collection schema")
+				}
+
+				// Check if source_attached_function_type matches
+				if sourceFunctionType, ok := existingSchema["source_attached_function_type"].(string); ok {
+					if sourceFunctionType != functionName {
+						return grpcutils.BuildAlreadyExistsGrpcError(fmt.Sprintf("output collection '%s' already exists with different function type '%s' (trying to attach '%s')",
+							attachedFunction.OutputCollectionName, sourceFunctionType, functionName))
+					}
+					// Function types match - use existing collection
+					collectionID, err = types.Parse(existingCollection.Collection.ID)
+					if err != nil {
+						log.Error("FinishCreateAttachedFunction: failed to parse existing collection ID", zap.Error(err))
+						return grpcutils.BuildInternalGrpcError("invalid collection ID")
+					}
+
+					// Add this function ID to the source_attached_function_ids array
+					var functionIDs []interface{}
+					if existingIDs, ok := existingSchema["source_attached_function_ids"].([]interface{}); ok {
+						functionIDs = existingIDs
+					}
+					functionIDs = append(functionIDs, attachedFunctionID.String())
+					existingSchema["source_attached_function_ids"] = functionIDs
+
+					// Update the collection schema with the new function ID
+					updatedSchemaBytes, err := json.Marshal(existingSchema)
+					if err != nil {
+						log.Error("FinishCreateAttachedFunction: failed to marshal updated schema", zap.Error(err))
+						return grpcutils.BuildInternalGrpcError("failed to update schema")
+					}
+					updatedSchemaStr := string(updatedSchemaBytes)
+
+					// Update the collection with the new schema
+					err = s.catalog.metaDomain.CollectionDb(txCtx).Update(&dbmodel.Collection{
+						ID:        existingCollection.Collection.ID,
+						SchemaStr: &updatedSchemaStr,
+					})
+					if err != nil {
+						log.Error("FinishCreateAttachedFunction: failed to update collection schema", zap.Error(err))
+						return err
+					}
+
+					created = false // Collection already existed
+				} else {
+					// Existing collection has no source_attached_function_type - reject
+					return grpcutils.BuildAlreadyExistsGrpcError(fmt.Sprintf("output collection '%s' already exists without attached function metadata", attachedFunction.OutputCollectionName))
+				}
+			} else {
+				// Existing collection has no schema - reject
+				return grpcutils.BuildAlreadyExistsGrpcError(fmt.Sprintf("output collection '%s' already exists without schema", attachedFunction.OutputCollectionName))
+			}
+		} else {
+			// 5. Create new output collection with segments
+			collectionID = types.NewUniqueID()
+			dimension := int32(1) // Default dimension for attached function output collections
+
+			// Use the schema string passed from Rust (contains default schema + source_attached_function_type)
+			schemaStr := req.OutputCollectionSchemaStr
+
+			collection := &model.CreateCollection{
+				ID:                   collectionID,
+				Name:                 attachedFunction.OutputCollectionName,
+				ConfigurationJsonStr: "{}", // Empty JSON object for default config
+				SchemaStr:            &schemaStr,
+				TenantID:             attachedFunction.TenantID,
+				DatabaseName:         database.Name,
+				Dimension:            &dimension,
+			}
+
+			// Create segments for the collection (distributed setup with HNSW)
+			segments := []*model.Segment{
+				{
+					ID:           types.NewUniqueID(),
+					Type:         "urn:chroma:segment/vector/hnsw-distributed",
+					Scope:        "VECTOR",
+					CollectionID: collectionID,
+				},
+				{
+					ID:           types.NewUniqueID(),
+					Type:         "urn:chroma:segment/metadata/blockfile",
+					Scope:        "METADATA",
+					CollectionID: collectionID,
+				},
+				{
+					ID:           types.NewUniqueID(),
+					Type:         "urn:chroma:segment/record/blockfile",
+					Scope:        "RECORD",
+					CollectionID: collectionID,
+				},
+			}
+
+			_, _, err = s.catalog.CreateCollectionAndSegments(txCtx, collection, segments, 0)
+			if err != nil {
+				log.Error("FinishCreateAttachedFunction: failed to create output collection", zap.Error(err))
+				if err == common.ErrCollectionUniqueConstraintViolation {
+					return grpcutils.BuildAlreadyExistsGrpcError(fmt.Sprintf("output collection '%s' already exists", collection.Name))
+				}
+				return err
+			}
 		}
 
 		// 6. Update attached function with output_collection_id and set is_ready to true

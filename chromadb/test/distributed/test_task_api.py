@@ -268,7 +268,7 @@ def test_functions_one_attached_function_per_collection(
 def test_attach_function_output_collection_already_exists(
     basic_http_client: System,
 ) -> None:
-    """Test that attach_function fails when output collection name already exists"""
+    """Test that attach_function fails when output collection name already exists without attached function metadata"""
     client = ClientCreator.from_system(basic_http_client)
     client.reset()
 
@@ -282,12 +282,62 @@ def test_attach_function_output_collection_already_exists(
     # Attempt to create task with output collection name that already exists
     with pytest.raises(
         ChromaError,
-        match=r"Output collection \[existing_output_collection\] already exists",
+        match=r"output collection 'existing_output_collection' already exists without attached function metadata",
     ):
         input_collection.attach_function(
             name="my_task",
             function=RECORD_COUNTER_FUNCTION,
             output_collection="existing_output_collection",
+            params=None,
+        )
+
+
+def test_multiple_functions_same_type_same_output_collection(
+    basic_http_client: System,
+) -> None:
+    """Test that multiple functions of the same type can write to the same output collection"""
+    client = ClientCreator.from_system(basic_http_client)
+    client.reset()
+
+    # Create three input collections
+    input_collection1 = client.create_collection(name="input_collection_1")
+    input_collection1.add(ids=["id1", "id2"], documents=["doc1", "doc2"])
+
+    input_collection2 = client.create_collection(name="input_collection_2")
+    input_collection2.add(ids=["id3", "id4"], documents=["doc3", "doc4"])
+
+    input_collection3 = client.create_collection(name="input_collection_3")
+    input_collection3.add(ids=["id5", "id6"], documents=["doc5", "doc6"])
+
+    # Attach first record_counter function
+    attached_fn1, created1 = input_collection1.attach_function(
+        name="counter_1",
+        function=RECORD_COUNTER_FUNCTION,
+        output_collection="shared_counter_output",
+        params=None,
+    )
+    assert attached_fn1 is not None
+    assert created1 is True
+
+    # Attach second record_counter function to the same output collection - should succeed
+    attached_fn2, created2 = input_collection2.attach_function(
+        name="counter_2",
+        function=RECORD_COUNTER_FUNCTION,
+        output_collection="shared_counter_output",
+        params=None,
+    )
+    assert attached_fn2 is not None
+    assert created2 is True
+
+    # Now try to attach a different function type to the same output collection - should fail
+    with pytest.raises(
+        ChromaError,
+        match=r"output collection 'shared_counter_output' already exists with different function type",
+    ):
+        input_collection3.attach_function(
+            name="statistics_1",
+            function=STATISTICS_FUNCTION,
+            output_collection="shared_counter_output",
             params=None,
         )
 
@@ -362,7 +412,7 @@ def test_delete_output_collection_detaches_function(basic_http_client: System) -
     # Delete the output collection directly
     client.delete_collection("output_collection")
 
-    # The attached function should now be gone - trying to get it should raise NotFoundError
+    # The attached function should now be detached since its output collection was deleted
     with pytest.raises(NotFoundError):
         input_collection.get_attached_function("my_function")
 
@@ -428,22 +478,27 @@ def test_partial_attach_function_repair(
     )
 
     # Create a task that counts records in the collection
-    # This should fail
-    with pytest.raises(
-        ChromaError, match=r"Output collection \[my_documents_counts\] already exists"
-    ):
-        attached_fn, _ = collection2.attach_function(
-            name="count_my_docs",
-            function=RECORD_COUNTER_FUNCTION,
-            output_collection="my_documents_counts",
-            params=None,
-        )
+    # This should succeed since both are record_counter functions
+    attached_fn2, created2 = collection2.attach_function(
+        name="count_my_docs2",
+        function=RECORD_COUNTER_FUNCTION,
+        output_collection="my_documents_counts",
+        params=None,
+    )
+    assert attached_fn2 is not None
+    assert created2 is True  # Both functions can share the same output collection
 
-    # Detach the function
+    # Detach the function with delete_output_collection=True
+    # This will delete the output collection and cascade delete ALL attached functions
     assert (
         collection.detach_function(attached_fn.name, delete_output_collection=True)
         is True
     )
+
+    # The second function should already be detached due to cascade delete
+    # Verify it's gone
+    with pytest.raises(NotFoundError):
+        collection2.get_attached_function(attached_fn2.name)
 
     # Create a task that counts records in the collection
     attached_fn, created = collection2.attach_function(
@@ -457,7 +512,7 @@ def test_partial_attach_function_repair(
 
 
 def test_output_collection_created_with_schema(basic_http_client: System) -> None:
-    """Test that output collections are created with the source_attached_function_id in the schema"""
+    """Test that output collections are created with the source_attached_function_type in the schema"""
     client = ClientCreator.from_system(basic_http_client)
     client.reset()
 
@@ -478,10 +533,10 @@ def test_output_collection_created_with_schema(basic_http_client: System) -> Non
     output_collection = client.get_collection(name="output_collection")
     assert output_collection is not None
 
-    # The source_attached_function_id is stored in the schema (not metadata)
+    # The source_attached_function_type is stored in the schema (not metadata)
     # We can't directly access the schema from the client, but we verify the collection exists
     # and the attached function orchestrator will use this field internally
-    assert "source_attached_function_id" in output_collection._model.pretty_schema()
+    assert "source_attached_function_type" in output_collection._model.pretty_schema()
 
     # Clean up
     input_collection.detach_function(attached_fn.name, delete_output_collection=True)

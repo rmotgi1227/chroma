@@ -2548,9 +2548,10 @@ impl ServiceBasedFrontend {
         .await?;
 
         // Step 3: Create output collection and set is_ready = true
-        // Generate a default HNSW schema for the output collection with the attached function ID
+        // Generate a default HNSW schema for the output collection with the attached function type and ID
         let mut output_schema = Schema::new_default(KnnIndex::Hnsw);
-        output_schema.source_attached_function_id = Some(attached_function_id.0.to_string());
+        output_schema.source_attached_function_ids = Some(vec![attached_function_id.to_string()]);
+        output_schema.source_attached_function_type = Some(function_id.clone());
         let output_schema_str = serde_json::to_string(&output_schema).map_err(|e| {
             chroma_types::AttachFunctionError::Internal(Box::new(chroma_error::TonicError(
                 tonic::Status::internal(format!(
